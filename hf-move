@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# hf-move — move Hugging Face cache blobs out of the hub cache to their real
+# filenames (resolved from the snapshot symlinks), keeping the repo tree clean.
+#
+# Usage:
+#   hf-move [-n] [-y] [-a] REPO_ID[:SUBDIR] [DEST_DIR]
+#
+#   With no arguments: shows 'hf cache ls' output, then lets you pick a repo
+#   interactively and move all its files to the current directory.
+#
+# Options:
+#   -n, --dry-run   Print what would be moved; do not touch anything.
+#   -y, --yes       No confirmation prompt (use with -a).
+#   -a, --all       Move every file in the revision (default: ask which ones).
+#   -h, --help      This text.
+set -euo pipefail
+
+CACHE_DIR="${HUGGINGFACE_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
+
+DRY=0 ASSUME_YES=0 MOVE_ALL=0
+HELP="Usage: hf-move [-n] [-y] [-a] REPO_ID[:SUBDIR] [DEST_DIR]
+
+Move files from the HF cache to their real filenames (the snapshot symlink
+targets) into DEST_DIR (default: current directory). After moving, the
+snapshot symlinks are replaced with .hf-moved stubs so 'hf cache' tools still
+see the repo. REPO_ID may be suffixed with :SUBDIR to move only that part
+(e.g. SomeOrg/SomeModel-GGUF:Q4_K_XL).
+
+Options:
+  -n, --dry-run   show what would happen, change nothing
+  -y, --yes       skip the confirmation prompt
+  -a, --all       move every file in the revision without asking
+  -h, --help      show this help"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n|--dry-run) DRY=1 ;;
+    -y|--yes)     ASSUME_YES=1 ;;
+    -a|--all)     MOVE_ALL=1 ;;
+    -h|--help)    echo "$HELP"; exit 0 ;;
+    -*)           echo "hf-move: unknown option $1" >&2; echo "$HELP" >&2; exit 2 ;;
+    *)            break ;;
+  esac
+  shift
+done
+
+run() { if [ "$DRY" = 1 ]; then echo "DRY-RUN: $*"; else "$@"; fi; }
+
+# --- default behavior: show the cache listing, then choose -------------------
+if [ $# -eq 0 ]; then
+  if command -v hf >/dev/null 2>&1; then
+    echo "== What's in the HF cache (hf cache ls --revisions) =="
+    hf cache ls --revisions || true
+  else
+    echo "Note: 'hf' command not found in PATH, so the cache listing is" >&2
+    echo "omitted. It ships with huggingface_hub >= 1.0 ('pip install -U" >&2
+    echo "huggingface_hub); if installed but not found, add your Python user" >&2
+    echo "bin dir (e.g. ~/.local/bin) to PATH." >&2
+  fi
+  echo
+  if [ ! -d "$CACHE_DIR" ]; then echo "hf-move: cache dir $CACHE_DIR not found" >&2; exit 1; fi
+  mapfile -t REPOS < <(find "$CACHE_DIR" -maxdepth 1 -type d \( -name 'models--*' -o -name 'datasets--*' \) \
+                       | sed -e "s|$CACHE_DIR/||" -e 's|^models--|-|' -e 's|^datasets--|d-|' -e 's|--|/|g')
+  if [ ${#REPOS[@]} -eq 0 ]; then echo "hf-move: no cached repos found" >&2; exit 1; fi
+  echo "Pick a repo to move files from (number, or type a repo id):"
+  nl -ba <(printf '%s\n' "${REPOS[@]}" | sed -e 's|^-||' -e 's|^d-|(dataset) |')
+  read -rp "> " CHOICE
+  if [[ "$CHOICE" =~ ^[0-9]+$ ]]; then
+    REPO="${REPOS[$((CHOICE-1))]}"
+  elif [ -d "$CACHE_DIR/models--${CHOICE//\//--}" ]; then
+    REPO="$CHOICE"
+  elif [ -d "$CACHE_DIR/datasets--${CHOICE//\//--}" ]; then
+    REPO="d-$CHOICE"
+  else
+    REPO="$CHOICE"
+  fi
+else
+  REPO="$1"; shift
+  [ $# -gt 0 ] && DEST="$1" || DEST="$PWD"
+fi
+DEST="${DEST:-$PWD}"
+
+# --- resolve repo id -> models--foo--bar directory ---------------------------
+REPO_ID_ONLY="${REPO%%:*}"
+if [[ "$REPO" == *:* ]]; then SUBDIR="${REPO#*:}"; else SUBDIR=""; fi
+case "$REPO_ID_ONLY" in
+  d-*) kind=datasets; REPO_ID_ONLY="${REPO_ID_ONLY#d-}" ;;
+  -*)  kind=models;   REPO_ID_ONLY="${REPO_ID_ONLY#-}"  ;;
+  *)   kind=models ;;
+esac
+REPO_DIR="$CACHE_DIR/${kind}--${REPO_ID_ONLY//\//--}"
+[ -d "$REPO_DIR" ] || { echo "hf-move: repo not in cache: $REPO_ID_ONLY ($REPO_DIR)" >&2; exit 1; }
+mapfile -t SNAPSHOTS < <(ls -1t "$REPO_DIR/snapshots" 2>/dev/null)
+[ ${#SNAPSHOTS[@]} -gt 0 ] || { echo "hf-move: no snapshots for $REPO_ID_ONLY" >&2; exit 1; }
+if [ ${#SNAPSHOTS[@]} -eq 1 ]; then
+  SNAP="${SNAPSHOTS[0]}"
+else
+  echo "Revisions (newest first):"; nl -ba <(printf '%s\n' "${SNAPSHOTS[@]}")
+  read -rp "Pick revision [1]: " RC; RC="${RC:-1}"
+  SNAP="${SNAPSHOTS[$((RC-1))]}"
+fi
+SNAP_DIR="$REPO_DIR/snapshots/$SNAP"
+
+# --- collect files to move ---------------------------------------------------
+if [ -n "$SUBDIR" ]; then
+  mapfile -t FILES < <(find "$SNAP_DIR/$SUBDIR" -type l | sed "s|^$SNAP_DIR/||")
+else
+  mapfile -t FILES < <(find "$SNAP_DIR" -type l | sed "s|^$SNAP_DIR/||")
+fi
+[ ${#FILES[@]} -gt 0 ] || { echo "hf-move: no files matched${SUBDIR:+ in '$SUBDIR'}" >&2; exit 1; }
+
+if [ "$MOVE_ALL" = 0 ] && [ -t 0 ]; then
+  echo "Files:"
+  nl -ba <(printf '%s\n' "${FILES[@]}")
+  echo "Move which? (comma-separated numbers, or 'a' for all)"
+  read -rp "> " SEL
+  if [ "$SEL" = a ] || [ -z "$SEL" ]; then :
+  else
+    declare -A KEEP=()
+    IFS=', ' read -ra NUMS <<< "$SEL"
+    for n in "${NUMS[@]}"; do [ -n "$n" ] && KEEP["$n"]=1; done
+    FILTERED=(); for i in "${!FILES[@]}"; do [ -n "${KEEP[$((i+1))]:-}" ] && FILTERED+=("${FILES[$i]}"); done
+    FILES=("${FILTERED[@]}")
+  fi
+fi
+
+# --- move --------------------------------------------------------------------
+echo "Moving ${#FILES[@]} file(s) from $SNAP_DIR -> $DEST"
+if [ "$ASSUME_YES" = 0 ] && [ -t 0 ]; then read -rp "Proceed? [Y/n] " ANS; [[ "${ANS:-y}" =~ ^[yY] ]] || { echo "Aborted."; exit 1; }; fi
+run mkdir -p "$DEST"
+MOVED=0 SKIPPED=0
+for f in "${FILES[@]}"; do
+  LINK="$SNAP_DIR/$f"
+  BLOB="$(readlink -m "$LINK")"
+  BASE="$(basename "$f")"          # real filename = snapshot symlink name
+  [ -e "$BLOB" ] || { echo "hf-move: blob missing for $f, skipping" >&2; SKIPPED=$((SKIPPED+1)); continue; }
+  if [ -e "$DEST/$BASE" ] && [ "$DRY" = 0 ]; then echo "hf-move: $DEST/$BASE exists, skipping" >&2; SKIPPED=$((SKIPPED+1)); continue; fi
+  SIZE=$(du -h "$BLOB" | cut -f1)
+  run mv "$BLOB" "$DEST/$BASE" && MOVED=$((MOVED+1)) && echo "moved ($SIZE): $BASE -> $DEST/$BASE"
+  # leave a stub so cache listings still account for the entry
+  if [ "$DRY" = 0 ]; then printf 'hf-moved-to: %s\n' "$DEST/$BASE" > "$LINK"; fi
+done
+echo "Done: $MOVED moved, $SKIPPED skipped."
